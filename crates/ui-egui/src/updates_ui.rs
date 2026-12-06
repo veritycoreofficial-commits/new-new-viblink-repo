@@ -22,10 +22,18 @@ const fn app_updates_allowed_for(identity: crate::os_window::LaunchIdentity) -> 
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Runtime {
-    /// This build's updater: absent in a nightly, which never checks, downloads or installs.
+    /// This build's updater, built on first use: a check, the check at start or a test. It stays
+    /// absent in a nightly, which never checks, downloads or installs.
     updater: Option<Updater>,
-    /// The desktop app turns the check at start on; tests leave it off.
-    startup_check: bool,
+    /// Whether this build may build an updater: false in a nightly.
+    allowed: bool,
+    /// The passes left before the check at start begins: `None` while it is off (tests) or once it
+    /// has begun. The desktop app turns it on.
+    startup_wait: Option<u8>,
+    /// The egui pass number of the last frame the window laid out while the startup wait runs.
+    drawn_frame: Option<u64>,
+    /// The egui pass number of the last frame the startup wait counted.
+    counted_frame: Option<u64>,
     /// Whether a modal update dialog was open in the last pass.
     was_modal: bool,
 }
@@ -35,10 +43,29 @@ impl Runtime {
     /// The runtime `identity` uses: a nightly keeps no updater at all, so no check, download,
     /// install or record can start from it.
     fn for_identity(identity: crate::os_window::LaunchIdentity) -> Self {
-        let updater = app_updates_allowed_for(identity).then(|| Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")));
-        Self { updater, startup_check: false, was_modal: false }
+        Self {
+            updater: None,
+            allowed: app_updates_allowed_for(identity),
+            startup_wait: None,
+            drawn_frame: None,
+            counted_frame: None,
+            was_modal: false,
+        }
+    }
+
+    /// The updater, built on the first call in a build that allows one; `None` in a nightly.
+    fn updater(&mut self) -> Option<&mut Updater> {
+        if self.updater.is_none() && self.allowed {
+            self.updater = Some(Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")));
+        }
+        self.updater.as_mut()
     }
 }
+
+/// The passes the window draws before the check at start begins, so its file reads, its thread
+/// and its request run after the first frames are on screen.
+#[cfg(not(target_arch = "wasm32"))]
+const STARTUP_CHECK_PASSES: u8 = 3;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for Runtime {
@@ -51,7 +78,7 @@ impl VectorcraftApp {
     /// Whether the app asks for a newer release when it starts (off until the desktop app turns it on).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_startup_update_check(&mut self, on: bool) {
-        self.updates_rt.startup_check = on;
+        self.updates_rt.startup_wait = on.then_some(STARTUP_CHECK_PASSES);
     }
 
     /// Starts the install helper of an update that is ready, so it installs once the process has
@@ -75,7 +102,8 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
     let dialogs = app.dialogs().ok_or("no window")?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(updater) = app.updates_rt.updater.as_mut() else {
+        let at_start = app.updates_rt.startup_wait.take().is_some();
+        let Some(updater) = app.updates_rt.updater() else {
             // A nightly's updates are the Launcher's: say so, rather than offer a stable release
             // that would install over the profile this build has to stay inside.
             dialogs.with(|h| {
@@ -93,6 +121,12 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
         dialogs.with(|h| {
             let _ = h.open_unless_open(check_dialog());
         });
+        // Read the last installation outcome before `check_now` marks startup as complete.
+        // The manual result replaces the installation notice. A recorded failure remains
+        // available to the update prompt if a release is offered.
+        if at_start {
+            updater.check_at_start();
+        }
         updater.check_now();
     }
     #[cfg(target_arch = "wasm32")]
@@ -105,19 +139,44 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// The window laid out a frame: while the check at start waits, the first pass of the frame is
+/// noted for the next [`tick`] to count, and another pass is asked for.
+pub(crate) fn frame_drawn(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.updates_rt.startup_wait.is_some() && ctx.current_pass_index() == 0 {
+        app.updates_rt.drawn_frame = Some(ctx.cumulative_pass_nr());
+        ctx.request_repaint();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ctx);
+}
+
 /// Before the shell pass: the updater works, and puts its startup prompt on the host, which must
 /// happen before `DialogHost::run`.
 pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         // A nightly keeps no updater: nothing here runs, so nothing checks, downloads or installs.
-        if app.updates_rt.updater.is_none() {
+        if !app.updates_rt.allowed && app.updates_rt.updater.is_none() {
             return;
         }
-        if app.updates_rt.startup_check
-            && let Some(updater) = app.updates_rt.updater.as_mut()
-        {
-            updater.check_at_start();
+        if let Some(left) = app.updates_rt.startup_wait {
+            // Only a frame the window laid out counts ([`frame_drawn`]), each one once: a logic
+            // pass of a hidden window, and another call after a frame was counted, leave the wait
+            // as it is.
+            if let Some(frame) = app.updates_rt.drawn_frame
+                && app.updates_rt.counted_frame != Some(frame)
+            {
+                app.updates_rt.counted_frame = Some(frame);
+                if left <= 1 {
+                    app.updates_rt.startup_wait = None;
+                    if let Some(updater) = app.updates_rt.updater() {
+                        updater.check_at_start();
+                    }
+                } else {
+                    app.updates_rt.startup_wait = Some(left - 1);
+                }
+            }
         }
         let Some(updater) = app.updates_rt.updater.as_mut() else { return };
         updater.tick(ctx);
@@ -297,6 +356,192 @@ mod tests {
         app
     }
 
+    /// An app whose updater signals on the returned channel each time its check asks for a
+    /// release, and finds none.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn app_with_signaling_check(name: &str) -> (VectorcraftApp, std::sync::mpsc::Receiver<()>) {
+        let (asked, signal) = std::sync::mpsc::channel::<()>();
+        let asked = std::sync::Mutex::new(asked);
+        let updater = isolated_updater(env!("CARGO_PKG_VERSION"), name).with_source(std::sync::Arc::new(move || {
+            if let Ok(asked) = asked.lock() {
+                let _ = asked.send(());
+            }
+            Ok(None)
+        }));
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.updates_rt.updater = Some(updater);
+        (app, signal)
+    }
+
+    /// The check at start waits for the window's first passes, asking for more while it waits,
+    /// and then asks for a release once.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_startup_check_begins_after_the_first_passes() {
+        let (mut app, signal) = app_with_signaling_check("deferred");
+        app.set_startup_update_check(true);
+        let ctx = crate::testing::ui_context();
+        // Whether a pass that runs `work` asks for another pass at once, as the window reads it.
+        let wants_next_pass = |work: &mut dyn FnMut(&egui::Context)| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| work(ui.ctx()));
+            out.textures_delta.clear();
+            out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero())
+        };
+        // egui asks for passes of its own at first; the count starts once an empty pass asks none.
+        let mut warmed = false;
+        for _ in 0..10 {
+            if !wants_next_pass(&mut |_| {}) {
+                warmed = true;
+                break;
+            }
+        }
+        assert!(warmed, "empty passes kept asking for more");
+        // Each pass ticks, as the window's logic does, and then lays out the frame. A tick counts
+        // the frame laid out before it; a second tick in the same pass does not count it again.
+        for pass in 0..STARTUP_CHECK_PASSES {
+            assert!(
+                wants_next_pass(&mut |ctx| {
+                    tick(&mut app, ctx);
+                    tick(&mut app, ctx);
+                    frame_drawn(&mut app, ctx);
+                }),
+                "pass {pass} asked for no further pass"
+            );
+            assert_eq!(app.updates_rt.startup_wait, Some(STARTUP_CHECK_PASSES - pass), "pass {pass} counted wrongly");
+        }
+        // Nothing started a thread yet, so no answer can be on its way.
+        assert!(matches!(signal.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the check asked early");
+        wants_next_pass(&mut |ctx| tick(&mut app, ctx));
+        assert!(app.updates_rt.startup_wait.is_none());
+        for _ in 0..10 {
+            tick(&mut app, &ctx);
+        }
+        assert!(app.updates_rt.updater.as_ref().is_some_and(|u| u.status() == &Status::Idle));
+        // Dropping the updater leaves the check's thread the only holder of the sender, so the
+        // count ends once that thread does, and at once if no check started.
+        app.updates_rt.updater = None;
+        assert_eq!(signal.iter().count(), 1, "the check at start asks for a release once");
+    }
+
+    /// A manual check ends the startup wait and reports its result even after an installation failed.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_check_during_the_startup_wait_ends_the_wait() {
+        let (mut app, signal) = app_with_signaling_check("early");
+        app.set_startup_update_check(true);
+        let ctx = crate::unsaved::ready_for_test(&mut app);
+        assert!(app.updates_rt.startup_wait.is_some(), "the first frame ended the wait");
+        let paths = craft::update::Paths::under(&update_root("early"));
+        std::fs::create_dir_all(paths.logs()).unwrap();
+        let record = paths.logs().join("self-update-error.txt");
+        std::fs::write(&record, "installation failed").unwrap();
+        // A record older than the running program counts as stale; date it after the program.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&record).unwrap().set_modified(later).unwrap();
+        check(&mut app).unwrap();
+        assert!(app.updates_rt.startup_wait.is_none(), "the check left the wait running");
+        // A requested check reports `Checking` over the recorded failure, and the dialog shows
+        // its own result when it answers.
+        assert_eq!(app.updates_rt.updater.as_ref().unwrap().status(), &Status::Checking);
+        for _ in 0..(STARTUP_CHECK_PASSES * 2) {
+            tick(&mut app, &ctx);
+        }
+        // The check read the recorded failure, and kept its reason for the next offer's prompt.
+        assert!(!record.exists(), "the check left the recorded failure unread");
+        let mut updater = app.updates_rt.updater.take().unwrap();
+        offer_and_wait(&mut updater, release_99());
+        assert!(
+            updater.status_message().is_some_and(|m| m.contains("installation failed")),
+            "the offer's prompt does not say why the last update failed: {:?}",
+            updater.status_message()
+        );
+        drop(updater);
+        assert!(signal.iter().count() >= 1, "the check asked for no release");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn repeated_logic_ticks_do_not_request_startup_repaints() {
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        app.set_startup_update_check(true);
+        let ctx = crate::testing::ui_context();
+        let (repaint, repaints) = std::sync::mpsc::channel();
+        ctx.set_repaint_observer(move |_| {
+            let _ = repaint.send(());
+        });
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| tick(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        // The first logic tick may count the pass that just completed.
+        tick(&mut app, &ctx);
+        let left = app.updates_rt.startup_wait;
+        while repaints.try_recv().is_ok() {}
+        for _ in 0..STARTUP_CHECK_PASSES {
+            tick(&mut app, &ctx);
+        }
+        assert_eq!(app.updates_rt.startup_wait, left);
+        assert!(matches!(repaints.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "logic ticks requested a repaint");
+        assert!(app.updates_rt.updater.is_none(), "logic ticks started the updater");
+    }
+
+    /// Passes of a hidden window, which run the logic and lay out no frame, leave the startup
+    /// wait as it is.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hidden_window_passes_do_not_count_toward_the_startup_wait() {
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        app.set_startup_update_check(true);
+        let ctx = crate::testing::ui_context();
+        let pass = |work: &mut dyn FnMut(&egui::Context)| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| work(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        pass(&mut |ctx| {
+            tick(&mut app, ctx);
+            frame_drawn(&mut app, ctx);
+        });
+        for _ in 0..(STARTUP_CHECK_PASSES * 4) {
+            pass(&mut |ctx| tick(&mut app, ctx));
+        }
+        assert_eq!(app.updates_rt.startup_wait, Some(STARTUP_CHECK_PASSES - 1), "hidden passes counted as drawn frames");
+        assert!(app.updates_rt.updater.is_none(), "hidden passes started the check at start");
+    }
+
+    /// With the check at start off, no number of passes starts one.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn no_pass_starts_a_check_while_the_startup_check_is_off() {
+        let (mut app, signal) = app_with_signaling_check("off");
+        app.set_startup_update_check(false);
+        let ctx = crate::testing::ui_context();
+        for _ in 0..(STARTUP_CHECK_PASSES * 4) {
+            tick(&mut app, &ctx);
+        }
+        // Dropping the updater drops the check's only sender, so `recv` ends at once if no
+        // check holds a clone of it.
+        app.updates_rt.updater = None;
+        assert!(signal.recv().is_err(), "a check asked for a release");
+    }
+
+    /// A build that allows updates builds no updater until something uses it: passes with the
+    /// check at start off, and the exit hook, leave it unbuilt.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_updater_is_built_only_when_used() {
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        assert!(app.updates_rt.updater.is_none(), "the runtime built an updater at once");
+        let ctx = crate::testing::ui_context();
+        for _ in 0..(STARTUP_CHECK_PASSES * 4) {
+            tick(&mut app, &ctx);
+            pump(&mut app, &ctx);
+        }
+        app.start_pending_update();
+        assert!(app.updates_rt.updater.is_none(), "a pass or the exit hook built an updater");
+        assert!(app.updates_rt.updater().is_some(), "a use builds the updater");
+    }
+
     /// A nightly keeps no updater: its check points at ArtCraft Launcher, and no frame or exit
     /// hook starts a check, a download or an install.
     #[test]
@@ -306,12 +551,13 @@ mod tests {
         assert!(app_updates_allowed_for(LaunchIdentity::Stable));
         assert!(!app_updates_allowed_for(LaunchIdentity::NightlyV1));
         assert!(Runtime::for_identity(LaunchIdentity::NightlyV1).updater.is_none());
-        assert!(Runtime::for_identity(LaunchIdentity::Stable).updater.is_some());
+        assert!(Runtime::for_identity(LaunchIdentity::NightlyV1).updater().is_none());
+        assert!(Runtime::for_identity(LaunchIdentity::Stable).allowed);
 
         let mut app = app_with_saved_object();
         // A nightly's runtime has no updater at all, so not even the frame that gives the app its
         // dialog host may start a check (`dialogs()` is `None` before that frame runs).
-        app.updates_rt.updater = None;
+        app.updates_rt = Runtime::for_identity(LaunchIdentity::NightlyV1);
         let ctx = crate::unsaved::ready_for_test(&mut app);
         let opened = app.dialogs().expect("the frame gives the app its dialog host").with(|h| h.open_dialogs().len());
         assert_eq!(opened, 0, "the first frame opens no update dialog in a nightly");
