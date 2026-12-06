@@ -8838,6 +8838,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-jxl",
  "craft-proof",
+ "craft-psd",
  "craft-stream-codecs",
  "craft-xml",
  "crc32fast",
