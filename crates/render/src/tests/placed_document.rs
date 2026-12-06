@@ -12,7 +12,8 @@ use crate::*;
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
 /// shows a linked red image over its left half (its own Show Images in Outline Mode off), one
 /// whose bytes start with `checker` also shows a 2×2 black and white checker image over all of it,
-/// and one whose bytes start with `bad` can't be read.
+/// one whose bytes start with `extrude-low` or `extrude-high` gives the blue a rendered Extrude at
+/// that quality, and one whose bytes start with `bad` can't be read.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
@@ -20,7 +21,14 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     let mut d = Document::new(40.0, 20.0);
     d.layers.clear();
     let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
-    let mut children = vec![Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue))];
+    let mut page = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue);
+    for quality in ["low", "high"] {
+        if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
+            let params = serde_json::json!({"render": {"mode": "rendered", "quality": quality}});
+            page.appearance.effects.push(vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params, visible: true });
+        }
+    }
+    let mut children = vec![Arc::new(page)];
     if bytes.starts_with(b"cut") {
         d.images.insert("cut-image".into(), ImageBlob::new("image/png", b"not a PNG: placed document".to_vec()));
         let im = vectorcraft_doc::ImageObject {
@@ -163,6 +171,57 @@ fn render(d: &Document, progressive: bool) -> Rendered {
 fn settle() {
     placed_document::wait_idle();
     assert!(!placed_document::busy(), "bitmaps still coming");
+}
+
+/// A draft ([`RenderOptions::three_d_draft`]) draws a placed document's rendered 3D at Low quality,
+/// not from the progressive bitmap made at the effect's own quality.
+#[test]
+fn a_draft_draws_a_placed_documents_3d_at_low_quality() {
+    let _serial = serial();
+    let opts = |progressive: bool, three_d_draft: bool| RenderOptions {
+        background: Some([255, 255, 255, 255]),
+        progressive_placed: progressive,
+        three_d_draft,
+        ..Default::default()
+    };
+    let low = Renderer::new().render(&doc_with("draft-3d-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &opts(false, false)).pixels;
+    let high_doc = doc_with("draft-3d-high", b"extrude-high");
+    let high = Renderer::new().render(&high_doc, 100, 100, Affine::IDENTITY, &opts(false, false)).pixels;
+    assert!(low != high, "Low and High draw differently");
+    let mut r = Renderer::new();
+    r.render(&high_doc, 100, 100, Affine::IDENTITY, &opts(true, false));
+    settle();
+    assert!(r.render(&high_doc, 100, 100, Affine::IDENTITY, &opts(true, false)).pixels != low, "the bitmap does not draw Low");
+    assert!(r.render(&high_doc, 100, 100, Affine::IDENTITY, &opts(true, true)).pixels == low, "a draft draws Low");
+}
+
+/// A draft of a document opened with only a placed document's preview draws its rendered 3D at
+/// Low quality in the frame whose bitmap job first reads the file, not from that bitmap.
+#[test]
+fn a_draft_draws_low_quality_when_its_bitmap_first_reads_the_file() {
+    let _serial = serial();
+    fn read_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+        (p.key == "draft-3d-cold").then(|| b"extrude-high".to_vec())
+    }
+    vectorcraft_doc::placed_document::set_file_reader(read_again);
+    let opts = |progressive: bool, three_d_draft: bool| RenderOptions {
+        background: Some([255, 255, 255, 255]),
+        progressive_placed: progressive,
+        three_d_draft,
+        ..Default::default()
+    };
+    let low = Renderer::new().render(&doc_with("draft-3d-cold-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &opts(false, false)).pixels;
+    let mut d = doc_with("draft-3d-cold", b"extrude-high");
+    let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4])
+        .expect("a 1×1 image");
+    let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+    let mut blob = ImageBlob::new("image/png", png.to_vec());
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert("draft-3d-cold".into(), blob);
+    placed_document::make_here_for("draft-3d-cold");
+    let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts(true, true)).pixels;
+    assert_eq!(placed_document::scheduled("draft-3d-cold"), 1, "the frame asks for the bitmap");
+    assert!(drawn == low, "the draft draws Low");
 }
 
 #[test]
